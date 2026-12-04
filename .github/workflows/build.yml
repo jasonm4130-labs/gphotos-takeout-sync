@@ -11,19 +11,14 @@ permissions:
 
 jobs:
   build:
-    # Mirrors jasonm4130-labs/transcoder's Blacksmith setup.
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # v2 ignores the v1 max-cache-size-mb input; the final prune step bounds
-      # retained cache before the post action commits the sticky disk.
-      - uses: useblacksmith/setup-docker-builder@19215110ab936351210feebdfa5b440b4493e184 # v2
-        with:
-          cache-key: gphotos-takeout-sync/Dockerfile
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -31,7 +26,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           # namespace follows the org (jasonm4130-labs)
           images: ghcr.io/${{ github.repository_owner }}/gphotos-takeout-sync
@@ -42,20 +37,12 @@ jobs:
             type=sha,prefix=sha-,format=short
 
       - name: Build and push
-        uses: useblacksmith/build-push-action@v2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-      # Prune only after success: Blacksmith does not commit failed jobs' disks.
-      # v2's own GC is age-based (unused for 8 days), so this is what bounds the
-      # sticky disk's size. A retention target, not a peak limit.
-      - name: Retain up to 5 GiB of Docker build cache
-        timeout-minutes: 5
-        run: |
-          docker buildx du
-          docker buildx prune --force --all --max-used-space 5gb
-          docker buildx du
+          cache-from: type=gha,scope=gphotos-takeout-sync
+          cache-to: type=gha,scope=gphotos-takeout-sync,mode=max

@@ -133,7 +133,7 @@ characters.
 
 ## Release process
 
-Releases are fully automated via GitHub Actions on Blacksmith runners:
+Releases are fully automated via GitHub Actions on GitHub-hosted runners:
 
 1. Decide the next version following [semver](https://semver.org/):
    - **patch** (`0.1.x`) — bug fixes, dependency bumps, docs.
@@ -152,7 +152,7 @@ Releases are fully automated via GitHub Actions on Blacksmith runners:
    ```
 
 4. The `build-and-push` workflow triggers automatically on the `v*` tag. It
-   builds the image on Blacksmith, pushes to
+   builds the image, pushes to
    `ghcr.io/jasonm4130-labs/gphotos-takeout-sync`, and tags it with the full
    semver (`0.2.0`), the major.minor (`0.2`), and a short `sha-` prefix.
    `docker/metadata-action` strips the leading `v`, so the GHCR tag is `0.2.0`
