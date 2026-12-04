@@ -74,7 +74,7 @@ VOLUME ["/work"]
 # Probe the scheduler process instead; run *freshness* is alerted on separately
 # from the scraped metrics. (backfill mode is one-shot and ignores HEALTHCHECK.)
 HEALTHCHECK --interval=5m --timeout=10s --start-period=30s --retries=3 \
-  CMD pidof supercronic >/dev/null 2>&1 || exit 1
+  CMD ["/bin/sh", "-c", "pidof supercronic >/dev/null 2>&1 || exit 1"]
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/entrypoint.sh"]
 CMD ["cron"]
