@@ -320,7 +320,7 @@ Example Telegraf scrape:
 Releases follow **semver** and are fully CI-driven:
 
 1. Tag a version: `git tag v0.1.4 && git push origin v0.1.4`.
-2. The [`build-and-push`](.github/workflows/build.yml) GitHub Actions workflow builds the image on a **Blacksmith** runner.
+2. The [`build-and-push`](.github/workflows/build.yml) GitHub Actions workflow builds the image on a GitHub-hosted runner.
 3. The image is pushed to **GHCR**: `ghcr.io/jasonm4130-labs/gphotos-takeout-sync`.
 
 The `docker/metadata-action` **strips the leading `v`**, so tag `v0.1.4` publishes
