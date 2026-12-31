@@ -6,11 +6,12 @@
 [![GHCR package](https://img.shields.io/badge/ghcr.io-jasonm4130--labs%2Fgphotos--takeout--sync-2496ED?logo=docker&logoColor=white)](https://github.com/jasonm4130-labs/gphotos-takeout-sync/pkgs/container/gphotos-takeout-sync)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A small Alpine container that periodically pulls your scheduled Google Takeout
-archives down from Google Drive, extracts them, and imports them into Immich —
-deduplicating against what is already on the server. It **fails loud**: every run
-writes a machine-readable metrics file so a wedged or broken sync never goes
-unnoticed.
+A small Alpine container with a static Go streaming orchestrator that pulls
+scheduled Google Takeout archives from Google Drive, stream-extracts `.tgz`
+chunks in bounded micro-batches, and imports them into Immich — deduplicating
+against what is already on the server and checkpointing progress per chunk and
+micro-batch. It **fails loud**: every run writes a machine-readable metrics file
+so a wedged or broken sync never goes unnoticed.
 
 ---
 
@@ -23,9 +24,10 @@ access. This broke `rclone`'s Google Photos backend and every tool like it.
 The only reliable, supported path to bulk-export a Google Photos library today is
 **Google Takeout** — and Takeout can be **scheduled** (every 2 months, for a
 year) with delivery straight to **Google Drive** as multi-GB archive chunks.
-This image automates the *second half* of that pipeline: it watches Drive, pulls
-the chunks, and feeds them into Immich. (You still configure the Takeout export
-itself once, in Google's UI — see [Setup](#setup).)
+This image automates the *second half* of that pipeline: it watches Drive,
+streams chunks through bounded local staging, and feeds them into Immich. (You
+still configure the Takeout export itself once, in Google's UI — see
+[Setup](#setup).)
 
 ---
 
@@ -37,26 +39,29 @@ flowchart LR
     TO -->|delivered as<br/>.tgz / .zip chunks| GD[(Google Drive)]
     subgraph container [gphotos-takeout-sync container]
         direction LR
-        RC[rclone copy] -->|/work/zips| EX[tar extract<br/>.tgz → /work/extracted]
+        RC[rclone lsjson / cat] -->|stream .tgz| EX[pgzip + tar<br/>bounded micro-batch → STAGE_DIR]
         EX --> IG[immich-go upload<br/>from-google-photos]
     end
-    GD -->|rclone copy| RC
+    GD -->|read-only stream| RC
     IG -->|checksum-deduped import| IM[(Immich server)]
 ```
 
 1. **Google Takeout** is configured (once) to export Photos every 2 months to **Google Drive**.
-2. On a cron schedule, the container runs `rclone copy` to pull new archive chunks from Drive into `/work/zips`.
-3. `.tgz`/`.tar.gz` chunks are **extracted** into `/work/extracted` (immich-go reads folders and `.zip`, not tarballs); `.zip` archives are passed through as-is.
-4. `immich-go upload from-google-photos` imports the result into Immich. Imports are **idempotent** — assets already on the server are skipped by checksum, so re-runs are safe.
-5. Local staging (`/work/zips`, `/work/extracted`) is emptied after a successful real run — the directories themselves stay, so either may be its own bind mount (e.g. bulk storage instead of the appdata volume). The source archives **stay in Google Drive** — rclone `copy` never deletes them.
+2. On a cron schedule, the Go orchestrator (`gphotos-takeout-sync`) acquires an exclusive lock (`/work/state/sync.lock`) and lists `.tgz`/`.tar.gz`/`.zip` chunks with read-only `rclone lsjson`.
+3. Already-completed batches and chunks recorded in `/work/state/checkpoint.json` are skipped without re-downloading.
+4. For `.tgz`/`.tar.gz` chunks, `rclone cat` streams bytes directly through `pgzip` + `archive/tar` into bounded micro-batches under `STAGE_DIR` (soft flush threshold `STAGE_FLUSH_BYTES`, hard cap `STAGE_HARD_CAP_BYTES`), avoiding intermediate archive disk copies and calling `POSIX_FADV_DONTNEED` on Linux to keep container page cache bounded.
+5. `immich-go upload from-google-photos` imports each micro-batch into Immich; uploaded media files are removed immediately while `.json` sidecars are retained across micro-batches and chunks of the same Takeout batch (and backed up in `/work/state/batch-sidecars.tar.gz` across restarts). If a run is interrupted mid-chunk, the next run fast-forwards committed entries and resumes cleanly.
+6. For `.zip` chunks, each chunk is fetched one at a time via read-only `rclone copyto` to `STAGE_DIR`, imported natively by `immich-go`, and removed immediately before fetching the next chunk.
+7. The source archives **stay in Google Drive** — `rclone` only ever runs `lsjson`, `cat`, and `copyto`.
 
 The container bundles:
 
 | Tool | Role |
 |------|------|
-| [`rclone`](https://rclone.org) | Pulls Takeout archives down from Google Drive |
+| `gphotos-takeout-sync` | Static Go orchestrator (`pgzip` + `tar` micro-batch streaming, checkpointing, page-cache hygiene, metrics) |
+| [`rclone`](https://rclone.org) | Read-only listing and streaming from Google Drive |
 | [`immich-go`](https://github.com/simulot/immich-go) `v0.32.0` | Imports Takeout into Immich (albums, EXIF, dates from JSON sidecars) |
-| [`supercronic`](https://github.com/aptible/supercronic) | Cron scheduler with proper exit-code logging to stdout |
+| [`supercronic`](https://github.com/aptible/supercronic) `v0.2.46` | Cron scheduler with proper exit-code logging to stdout |
 | `su-exec` / `tini` | Drops privileges to `PUID:PGID`; clean init/signal handling |
 
 ---
@@ -65,14 +70,15 @@ The container bundles:
 
 ### 1. `docker run` (one-shot backfill of a local folder)
 
-Use this for the **initial bulk import** of an already-downloaded, already-extracted
-Takeout, with no rclone involved. Start with `DRY_RUN=1` to preview:
+Use this for the **initial bulk import** of an already-downloaded Takeout
+(either an extracted folder or local `.tgz`/`.zip` archives), with no rclone
+involved. Start with `DRY_RUN=1` to preview:
 
 ```bash
 docker run --rm --network immich_default \
   -e DRY_RUN=1 \
   -e IMMICH_SERVER=http://immich-server:2283 \
-  -v /path/to/extracted/takeout:/backfill:ro \
+  -v /path/to/takeout:/backfill:ro \
   -v /path/to/immich_api_key.txt:/run/secrets/immich_api_key:ro \
   ghcr.io/jasonm4130-labs/gphotos-takeout-sync:latest backfill
 ```
@@ -86,20 +92,24 @@ Compose deployment).
 ```yaml
 services:
   gphotos-takeout-sync:
-    image: ghcr.io/jasonm4130-labs/gphotos-takeout-sync:0.1.5
+    image: ghcr.io/jasonm4130-labs/gphotos-takeout-sync:0.1.8
     container_name: gphotos-takeout-sync
     environment:
       SYNC_SOURCE: drive
       IMMICH_SERVER: http://immich-server:2283
       RCLONE_REMOTE: gdrive:Takeout          # rclone remote:path holding your Takeout
       CRON_SCHEDULE: "0 4 5 */2 *"           # 04:00 on the 5th, every 2nd month
+      STAGE_DIR: /stage                      # fast ephemeral micro-batch staging
+      STAGE_FLUSH_BYTES: "4294967296"        # 4 GiB soft flush threshold
+      STAGE_HARD_CAP_BYTES: "7516192768"     # 7 GiB hard staging cap
       TZ: Australia/Melbourne
       PUID: 99                               # match the owner of your /work volume
       PGID: 100                              # (use `id -u` / `id -g` on Linux hosts)
       UMASK: "002"
       # DRY_RUN: "1"                         # uncomment to preview without writing
     volumes:
-      - gphotos_work:/work                   # persists state/, .cache/, staging
+      - gphotos_work:/work                   # persists state/ and .cache/
+      - gphotos_stage:/stage                 # disk-backed ephemeral staging (>= 10 GiB; avoid tmpfs as it counts against cgroup RAM)
     secrets:
       - immich_api_key
       - rclone_conf
@@ -117,6 +127,7 @@ services:
 
 volumes:
   gphotos_work:
+  gphotos_stage:                             # local disk volume (not tmpfs, which consumes container RAM)
 
 secrets:
   immich_api_key:
@@ -214,8 +225,8 @@ mode, the **sync source**.
 
 | Source | Behaviour |
 |--------|-----------|
-| `drive` (default) | `rclone copy ${RCLONE_REMOTE}` → `/work/zips`, extract tarballs, then `immich-go` import. |
-| `local` | `immich-go` import of `${LOCAL_PATH}` directly (no rclone). Same logic the `backfill` command uses, but on a schedule. |
+| `drive` (default) | Streams `.tgz`/`.tar.gz` chunks via `rclone cat` (or single `.zip` chunks via `rclone copyto`) into `STAGE_DIR` micro-batches, checkpointed in `/work/state/checkpoint.json`. |
+| `local` | Imports `${LOCAL_PATH}` directly if extracted/`.zip`, or streams `.tgz`/`.tar.gz` archives in bounded micro-batches with `local` checkpointing (read-only against `LOCAL_PATH`). |
 
 In short: `backfill` is the one-shot equivalent of scheduled `SYNC_SOURCE=local`.
 
@@ -230,14 +241,19 @@ Every environment variable the code reads, with its default and meaning:
 | `SYNC_SOURCE` | `drive` | `drive` (rclone from Drive) or `local` (import a local folder). Used as the `sync.sh` arg in cron mode. |
 | `IMMICH_SERVER` | `http://immich-server:2283` | Immich API base URL. |
 | `RCLONE_REMOTE` | `gdrive:Takeout` | rclone `remote:path` source for `drive` mode. |
-| `LOCAL_PATH` | `/backfill` | Source folder for `local`/`backfill` import. |
+| `LOCAL_PATH` | `/backfill` | Source folder or archive for `local`/`backfill` import. |
 | `CRON_SCHEDULE` | `0 4 5 */2 *` | supercronic schedule (cron mode). |
-| `DRY_RUN` | `0` | Set to `1` to add `immich-go --dry-run` (no assets written, staging not cleaned up). Declared as `0` in the image `ENV`; the code also falls back to `0`. |
-| `WORK_DIR` | `/work` | Working/state root. Holds `zips/`, `extracted/`, `state/`, and immich-go's `.cache/`. |
+| `DRY_RUN` | `0` | Set to `1` to add `immich-go --dry-run`, skip checkpoint completion updates, and preserve `last_success` (flushed micro-batch media is still cleaned unless `KEEP_STAGE=1`). |
+| `KEEP_STAGE` | `0` | Set to `1` with `DRY_RUN=1` to keep flushed micro-batch media in `STAGE_DIR` for debugging. |
+| `WORK_DIR` | `/work` | Persistent state (`state/`) and cache (`.cache/`) root. |
+| `STAGE_DIR` | `${WORK_DIR}/stage` | Ephemeral micro-batch staging directory. Mount a fast local volume or bounded `emptyDir` here in production. |
+| `STAGE_FLUSH_BYTES` | `4294967296` | Soft micro-batch flush threshold (4 GiB), triggered at directory boundaries before media entries. |
+| `STAGE_HARD_CAP_BYTES` | `7516192768` | Hard block-rounded staging ceiling (7 GiB) covering both staged media and retained `.json` sidecars. |
+| `IMMICH_CONCURRENT_TASKS` | `4` | Passed to `immich-go --concurrent-tasks`. |
 | `IMMICH_API_KEY_FILE` | `/run/secrets/immich_api_key` | Path to the Immich API key secret. Overridden internally to the re-staged copy at runtime (see [Security](#security)). |
 | `RCLONE_CONF_FILE` | `/run/secrets/rclone_conf` | Path to the rclone config secret. Overridden internally to the re-staged copy at runtime. |
-| `PUID` | `99` | Run-user UID. Match the owner of your `/work` volume (Unraid `nobody`). |
-| `PGID` | `100` | Run-user GID. Match the group of your `/work` volume (Unraid `users`). |
+| `PUID` | `99` | Run-user UID. Match the owner of your `/work` volume. |
+| `PGID` | `100` | Run-user GID. Match the group of your `/work` volume. |
 | `UMASK` | `002` | umask for created files. |
 | `TZ` | *(unset → UTC)* | Container timezone (affects cron firing time and log timestamps; `tzdata` is bundled). |
 
@@ -246,16 +262,16 @@ Secrets are read from **files only, never env vars**, Docker-secret style:
 - `/run/secrets/immich_api_key` — the Immich API key.
 - `/run/secrets/rclone_conf` — the rclone config containing the Google Drive remote (`drive` mode only).
 
-`immich-go` is always invoked with `--include-unmatched=true`, so media without a
-JSON sidecar still imports.
+`immich-go` is always invoked with `--include-unmatched=true --no-ui`, so media
+without a JSON sidecar still imports and container logs remain clean.
 
 ---
 
 ## Monitoring
 
-After every run, `sync.sh` atomically writes `/work/state/metrics` as `KEY=VALUE`
-lines, suitable for Telegraf's `inputs.exec`, a Prometheus textfile collector, or a
-shell healthcheck:
+After every run, `gphotos-takeout-sync` atomically writes `/work/state/metrics` as
+`KEY=VALUE` lines, suitable for Telegraf's `inputs.exec`, a Prometheus textfile
+collector, or a shell healthcheck:
 
 ```ini
 gphotos_sync_exit_code=0
@@ -267,17 +283,18 @@ gphotos_sync_last_run=1718600000
 | Key | Meaning |
 |-----|---------|
 | `gphotos_sync_exit_code` | `0` if the last run succeeded, `1` if it failed. |
-| `gphotos_sync_assets_imported` | Best-effort count parsed from immich-go's summary. Advisory only — format varies by immich-go version. |
-| `gphotos_sync_last_success` | Unix epoch of the last **successful** run. Preserved across failed runs so a staleness alert stays meaningful. |
+| `gphotos_sync_assets_imported` | Best-effort count summed across `immich-go` micro-batches in the run. `0` when all Drive archives were already checkpointed. |
+| `gphotos_sync_last_success` | Unix epoch of the last **successful** run that imported new content. Preserved across failed runs, `DRY_RUN=1` runs, and no-op repeat runs so staleness alerts stay meaningful. |
 | `gphotos_sync_last_run` | Unix epoch of the last run (success or failure). |
 
-The full immich-go output of the most recent run is teed to
-`/work/state/last-import.log` — your first stop when a run fails.
+The full `immich-go` output of the most recent run is written to
+`/work/state/last-import.log` (old `immich-go_*.log` files under
+`/work/.cache/immich-go/` are automatically pruned to keep `/work` bounded).
 
 **Recommended alerts:**
 
 - **Failure:** `gphotos_sync_exit_code != 0`.
-- **Staleness:** `now - gphotos_sync_last_success` exceeds your export cadence (e.g. > 65 days for a bi-monthly schedule) — catches a cron that silently stopped firing.
+- **Staleness:** `now - gphotos_sync_last_success` exceeds your export cadence (e.g. > 65 days for a bi-monthly schedule) — catches a cron that silently stopped firing or stopped receiving new exports.
 - **Zero-growth (soft):** `gphotos_sync_assets_imported == 0` across several runs — a weak signal that something upstream (Takeout/Drive) dried up.
 
 Example Telegraf scrape:
@@ -294,11 +311,11 @@ Example Telegraf scrape:
 ## Security
 
 - **Non-root by design.** The entrypoint runs briefly as root only to fix `/work`
-  ownership and stage secrets, then drops to `PUID:PGID` via `su-exec` for the
-  actual workload (cron, rclone, immich-go).
+  and `STAGE_DIR` ownership and stage secrets, then drops to `PUID:PGID` via
+  `su-exec` for the actual workload (cron, rclone, immich-go, orchestrator).
 - **File secrets, not env vars.** Credentials are read from files under
   `/run/secrets`, never from environment variables — `docker inspect` exposes env
-  but not file contents.
+  but not file contents. Secret values are redacted from command logs and output.
 - **Secret re-staging.** Docker Compose (non-swarm) bind-mounts file secrets as
   `0600 root:root`, which the unprivileged run user cannot read. The entrypoint
   copies them to `/tmp/secrets` as `0600 PUID:PGID` (writable so rclone can persist
@@ -307,11 +324,9 @@ Example Telegraf scrape:
   `root:root 0600`.
 - **The rclone config is a live credential.** It carries a Google OAuth refresh
   token — treat `rclone.conf` exactly like a password.
-- **`HOME` is set to the work dir.** immich-go (via Go's `os.UserCacheDir`) writes
-  to `$HOME/.cache`. The run user has no home directory, so without this it would
-  fall back to root-owned `/.cache` and die with `mkdir /.cache: permission denied`.
-  Pointing `HOME` at `WORK_DIR` keeps the cache under `/work/.cache`, where it
-  persists across the drive-mode staging cleanup.
+- **`XDG_CACHE_HOME` & `HOME` are pinned under `WORK_DIR`.** immich-go writes
+  cache/log state to `$XDG_CACHE_HOME`. Setting both ensures `/work/.cache` is
+  used instead of root-owned `/.cache`, and old logs are pruned automatically.
 
 ---
 
@@ -319,13 +334,13 @@ Example Telegraf scrape:
 
 Releases follow **semver** and are fully CI-driven:
 
-1. Tag a version: `git tag v0.1.4 && git push origin v0.1.4`.
+1. Tag a version: `git tag v0.1.8 && git push origin v0.1.8`.
 2. The [`build-and-push`](.github/workflows/build.yml) GitHub Actions workflow builds the image on a GitHub-hosted runner.
 3. The image is pushed to **GHCR**: `ghcr.io/jasonm4130-labs/gphotos-takeout-sync`.
 
-The `docker/metadata-action` **strips the leading `v`**, so tag `v0.1.4` publishes
-image tag `0.1.4` (plus `0.1`, a `sha-<short>` tag, and `latest` for the highest
-non-prerelease semver). **Current version: `v0.1.5`.**
+The `docker/metadata-action` **strips the leading `v`**, so tag `v0.1.8` publishes
+image tag `0.1.8` (plus `0.1`, a `sha-<short>` tag, and `latest` for the highest
+non-prerelease semver).
 
 Bump the **minor** version for breaking env-var or behaviour changes; **patch** for
 fixes and dependency bumps.
@@ -336,14 +351,14 @@ fixes and dependency bumps.
 
 | Symptom | Cause / Fix |
 |---------|-------------|
-| **`no .tgz/.tar.gz/.zip in /work/zips after rclone copy`** | rclone connected but `RCLONE_REMOTE` points at an empty/wrong path, or no new Takeout has landed. Check `rclone ls gdrive:Takeout`. Note that `.tgz`/`.tar.gz` are extracted; `.zip` is passed through — other formats are ignored. |
+| **`no .tgz/.tar.gz/.zip in gdrive:Takeout — nothing to import`** | rclone connected but `RCLONE_REMOTE` points at an empty/wrong path, or no Takeout has landed. Check `rclone ls gdrive:Takeout`. Note that `.tgz`/`.tar.gz` and `.zip` are handled — other formats are ignored. |
 | **`missing immich api key` / `missing rclone conf`** | The secret file is not readable. Compose mounts secrets `0600 root:root`; the entrypoint re-stages readable copies — if you bind-mount the secret some other way, ensure it lands at `/run/secrets/immich_api_key` and `/run/secrets/rclone_conf`. |
-| **`mkdir /.cache: permission denied`** | immich-go couldn't write its cache because `HOME` wasn't writable. The image sets `HOME=/work`, so this means `/work` itself isn't writable by `PUID:PGID` — fix ownership of the volume (`chown -R 99:100 /work` or set `PUID`/`PGID` to match the volume owner). |
+| **`mkdir /.cache: permission denied`** | `WORK_DIR` isn't writable by `PUID:PGID` — fix ownership of the volume (`chown -R 99:100 /work` or set `PUID`/`PGID` to match the volume owner). |
 | **immich-go rejects the API key / 401** | Wrong or revoked key, or a trailing newline in the secret file. Re-create with `printf '%s'` (no newline) and confirm the key in Immich → Account Settings → API Keys. |
 | **rclone OAuth token expired / `failed to get token`** | The stored refresh token went stale. Re-authenticate on your host with `rclone config reconnect gdrive:`, then copy the refreshed `rclone.conf` back into the secret and recreate the container. |
-| **Google Drive storage keeps filling up** | Intentional — `rclone copy` **never deletes** the source. Drive housekeeping is manual: prune old Takeout chunks in Drive yourself once they've imported. |
-| **Want to preview without importing** | Set `DRY_RUN=1`. It adds `--dry-run` and skips staging cleanup, so you can inspect what *would* happen and what landed in `/work`. |
-| **Run failed — what happened?** | Read `/work/state/last-import.log` (full immich-go output of the last run) and check `gphotos_sync_exit_code` in `/work/state/metrics`. |
+| **Google Drive storage keeps filling up** | Intentional — `rclone` **never deletes** the source. Drive housekeeping is manual: prune old Takeout chunks in Drive yourself once they've imported. |
+| **Want to preview without importing** | Set `DRY_RUN=1`. It adds `--dry-run`, skips checkpoint completion updates, and preserves `last_success`. Set `KEEP_STAGE=1` alongside `DRY_RUN=1` for small fixtures if you want to inspect staged media. |
+| **Run failed — what happened?** | Read `/work/state/last-import.log` (full `immich-go` output of the last run), check `/work/state/checkpoint.json` for resume progress, and check `gphotos_sync_exit_code` in `/work/state/metrics`. |
 
 ---
 

@@ -1,7 +1,11 @@
 # local runtime / scratch
-work/
-state/
+/work/
+/stage/
+/state/
 *.log
+*.out
+coverage.*
+/gphotos-takeout-sync
 
 # never commit secrets or rclone configs
 *.conf
