@@ -20,13 +20,21 @@
       "groupName": "github actions"
     },
     {
-      "description": "supercronic's ARG carries a pinned SHA256 next to the version; a version-only bump fails the build's checksum step by design. Do not automerge — update SUPERCRONIC_SHA256 in the same PR.",
+      "description": "Ignore unstable simulot/immich-go pre-releases (e.g. v1.0.0-alpha1) so Renovate only proposes stable releases.",
+      "matchDepNames": [
+        "simulot/immich-go"
+      ],
+      "ignoreUnstable": true,
+      "allowedVersions": "!/-(alpha|beta|rc)/i"
+    },
+    {
+      "description": "supercronic's ARGs carry pinned SHA256s next to the version; a version-only bump fails the build's checksum step by design. Do not automerge — update SUPERCRONIC_SHA256_AMD64 and SUPERCRONIC_SHA256_ARM64 in the same PR.",
       "matchDepNames": [
         "aptible/supercronic"
       ],
       "automerge": false,
       "prBodyNotes": [
-        "Update `SUPERCRONIC_SHA256` from the release's checksum file in this PR, or the image build fails at the sha256sum check."
+        "Update both `SUPERCRONIC_SHA256_AMD64` and `SUPERCRONIC_SHA256_ARM64` from the release binaries in this PR, or the image build fails at the sha256sum check."
       ]
     }
   ],
